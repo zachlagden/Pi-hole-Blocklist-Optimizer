@@ -1,5 +1,6 @@
 use regex::Regex;
 use std::collections::HashSet;
+use std::net::Ipv4Addr;
 use std::sync::LazyLock;
 
 const MAX_DOMAIN_LENGTH: usize = 253;
@@ -108,6 +109,7 @@ pub enum Parsed {
     Block { entry: Entry, important: bool },
     BadFilter(String),
     ModifierRule,
+    IpLiteral,
 }
 
 struct Rule<'a> {
@@ -184,7 +186,14 @@ fn valid_domain(domain: &str) -> Option<String> {
     (!d.contains('*') && validate_domain(&d)).then_some(d)
 }
 
+fn is_ip_literal(domain: &str) -> bool {
+    domain.parse::<Ipv4Addr>().is_ok()
+}
+
 fn block(domain: &str, wildcard: bool, important: bool) -> Parsed {
+    if is_ip_literal(&normalize_domain(domain)) {
+        return Parsed::IpLiteral;
+    }
     match valid_domain(domain) {
         None => Parsed::Ignored,
         Some(d) => Parsed::Block {
@@ -413,6 +422,20 @@ mod tests {
             parse_line("||example.org/ads^$dnstype=A", true),
             Parsed::Ignored
         );
+    }
+
+    #[test]
+    fn test_parse_line_drops_ip_literals() {
+        assert_eq!(parse_line("0.0.0.0 1.2.3.4", false), Parsed::IpLiteral);
+        assert_eq!(parse_line("0.0.0.0 0.0.0.0", false), Parsed::IpLiteral);
+        assert_eq!(parse_line("93.184.216.34", false), Parsed::IpLiteral);
+        assert_eq!(parse_line("||93.184.216.34^", true), Parsed::IpLiteral);
+        assert_eq!(parse_line("*.93.184.216.34", true), Parsed::IpLiteral);
+        assert_eq!(
+            parse_line("4.3.2.1.in-addr.arpa", false),
+            exact("4.3.2.1.in-addr.arpa")
+        );
+        assert_eq!(parse_line("1.2.3.example", false), exact("1.2.3.example"));
     }
 
     #[test]

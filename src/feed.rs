@@ -7,6 +7,7 @@ use crate::domain::{parse_line, rule_text, Parsed};
 pub struct FeedCounts {
     pub modifier_rules: usize,
     pub disabled_rules: usize,
+    pub ip_literals: usize,
 }
 
 impl FeedCounts {
@@ -18,6 +19,7 @@ impl FeedCounts {
         let parts = [
             ("modifier rules skipped", self.modifier_rules),
             ("rules disabled by $badfilter", self.disabled_rules),
+            ("IP literals dropped", self.ip_literals),
         ];
         parts
             .iter()
@@ -32,6 +34,7 @@ impl AddAssign for FeedCounts {
     fn add_assign(&mut self, other: Self) {
         self.modifier_rules += other.modifier_rules;
         self.disabled_rules += other.disabled_rules;
+        self.ip_literals += other.ip_literals;
     }
 }
 
@@ -64,6 +67,7 @@ pub fn parse_feed(text: &str, allow_wildcards: bool) -> Feed {
                 keys.insert(entry.into_key());
             }
             Parsed::BadFilter(_) | Parsed::ModifierRule => counts.modifier_rules += 1,
+            Parsed::IpLiteral => counts.ip_literals += 1,
             Parsed::Ignored => {}
         }
     }
@@ -128,16 +132,17 @@ mod tests {
     }
 
     #[test]
-    fn modifier_rules_are_counted_not_blocked() {
+    fn modifier_rules_and_ip_literals_are_counted_not_blocked() {
         let text = "||a.com^$dnsrewrite=1.2.3.4\n||b.com^$client=10.0.0.1\n||c.com^$important\n\
-                    0.0.0.0 d.com\n";
+                    0.0.0.0 10.1.2.3\n10.9.8.7\n0.0.0.0 d.com\n";
         let feed = parse_feed(text, false);
         assert_eq!(keys(&feed), vec!["c.com", "d.com"]);
         assert_eq!(
             feed.counts,
             FeedCounts {
                 modifier_rules: 2,
-                disabled_rules: 0,
+                ip_literals: 2,
+                ..FeedCounts::default()
             }
         );
     }
@@ -146,8 +151,12 @@ mod tests {
     fn counts_describe_only_what_happened() {
         let counts = FeedCounts {
             modifier_rules: 5,
-            disabled_rules: 0,
+            ip_literals: 2,
+            ..FeedCounts::default()
         };
-        assert_eq!(counts.describe(), "modifier rules skipped: 5");
+        assert_eq!(
+            counts.describe(),
+            "modifier rules skipped: 5, IP literals dropped: 2"
+        );
     }
 }
