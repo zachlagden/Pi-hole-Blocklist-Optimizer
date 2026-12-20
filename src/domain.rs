@@ -86,25 +86,41 @@ pub fn parent_domains(domain: &str) -> impl Iterator<Item = &str> {
         .map(move |(i, _)| &domain[i + 1..])
 }
 
-pub fn collapse_entries(keys: &HashSet<String>, all_wildcard: bool) -> Vec<Entry> {
-    let is_wildcard = |key: &str| all_wildcard || is_wildcard_key(key);
-    let wildcards: HashSet<&str> = keys
-        .iter()
-        .filter(|k| is_wildcard(k))
+pub fn wildcard_domains(keys: &HashSet<String>, all_wildcard: bool) -> HashSet<&str> {
+    keys.iter()
+        .filter(|k| all_wildcard || is_wildcard_key(k))
         .map(|k| key_domain(k))
+        .collect()
+}
+
+pub fn collapse_entries(
+    keys: &HashSet<String>,
+    candidates: &HashSet<&str>,
+    is_demoted: impl Fn(&str) -> bool,
+) -> Vec<Entry> {
+    let wildcards: HashSet<&str> = candidates
+        .iter()
+        .copied()
+        .filter(|d| !is_demoted(d))
         .collect();
     let covered = |domain: &str| parent_domains(domain).any(|p| wildcards.contains(p));
 
-    let mut entries: Vec<Entry> = wildcards
+    let mut entries: Vec<Entry> = candidates
         .iter()
         .filter(|d| !covered(d))
-        .map(|d| Entry::Wildcard(d.to_string()))
+        .map(|d| {
+            if wildcards.contains(d) {
+                Entry::Wildcard(d.to_string())
+            } else {
+                Entry::Exact(d.to_string())
+            }
+        })
         .collect();
     entries.extend(
         keys.iter()
-            .filter(|k| !is_wildcard(k))
-            .filter(|d| !wildcards.contains(d.as_str()) && !covered(d))
-            .map(|d| Entry::Exact(d.clone())),
+            .map(|k| key_domain(k))
+            .filter(|d| !candidates.contains(d) && !covered(d))
+            .map(|d| Entry::Exact(d.to_string())),
     );
     entries
 }
@@ -539,62 +555,146 @@ mod tests {
         lines
     }
 
+    fn collapse(items: &[&str], all_wildcard: bool, demoted: &[&str]) -> Vec<String> {
+        let keys = keys(items);
+        let candidates = wildcard_domains(&keys, all_wildcard);
+        sorted_lines(collapse_entries(&keys, &candidates, |d| {
+            demoted.contains(&d)
+        }))
+    }
+
     #[test]
     fn test_collapse_abp_output_has_no_duplicates() {
-        let entries = collapse_entries(&keys(&["foo.com", "||foo.com^"]), true);
-        assert_eq!(sorted_lines(entries), vec!["||foo.com^"]);
+        assert_eq!(
+            collapse(&["foo.com", "||foo.com^"], true, &[]),
+            vec!["||foo.com^"]
+        );
     }
 
     #[test]
     fn test_collapse_abp_output_drops_covered_subdomains() {
-        let entries = collapse_entries(
-            &keys(&[
-                "example.com",
-                "ads.example.com",
-                "a.b.example.com",
-                "other.com",
-            ]),
-            true,
-        );
         assert_eq!(
-            sorted_lines(entries),
+            collapse(
+                &[
+                    "example.com",
+                    "ads.example.com",
+                    "a.b.example.com",
+                    "other.com",
+                ],
+                true,
+                &[],
+            ),
             vec!["||example.com^", "||other.com^"]
         );
     }
 
     #[test]
     fn test_collapse_drops_exact_entries_covered_by_wildcards() {
-        let entries = collapse_entries(
-            &keys(&[
-                "||example.com^",
-                "example.com",
-                "ads.example.com",
-                "||cdn.example.com^",
-                "other.com",
-            ]),
-            false,
-        );
         assert_eq!(
-            sorted_lines(entries),
+            collapse(
+                &[
+                    "||example.com^",
+                    "example.com",
+                    "ads.example.com",
+                    "||cdn.example.com^",
+                    "other.com",
+                ],
+                false,
+                &[],
+            ),
             vec!["0.0.0.0 other.com", "||example.com^"]
         );
     }
 
     #[test]
     fn test_collapse_keeps_exact_subdomains_without_wildcard_parent() {
-        let entries = collapse_entries(&keys(&["example.com", "ads.example.com"]), false);
         assert_eq!(
-            sorted_lines(entries),
+            collapse(&["example.com", "ads.example.com"], false, &[]),
             vec!["0.0.0.0 ads.example.com", "0.0.0.0 example.com"]
         );
     }
 
     #[test]
     fn test_collapse_does_not_match_partial_labels() {
-        let entries = collapse_entries(&keys(&["||example.com^", "badexample.com"]), false);
         assert_eq!(
-            sorted_lines(entries),
+            collapse(&["||example.com^", "badexample.com"], false, &[]),
             vec!["0.0.0.0 badexample.com", "||example.com^"]
+        );
+    }
+
+    #[test]
+    fn test_collapse_demoted_wildcard_becomes_exact_and_uncovers_subdomains() {
+        assert_eq!(
+            collapse(
+                &[
+                    "||example.com^",
+                    "ads.example.com",
+                    "a.ads.example.com",
+                    "||other.com^",
+                    "x.other.com",
+                ],
+                false,
+                &["example.com"],
+            ),
+            vec![
+                "0.0.0.0 a.ads.example.com",
+                "0.0.0.0 ads.example.com",
+                "0.0.0.0 example.com",
+                "||other.com^",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_collapse_demoted_wildcard_is_not_duplicated_by_its_exact_key() {
+        assert_eq!(
+            collapse(&["||example.com^", "example.com"], false, &["example.com"]),
+            vec!["0.0.0.0 example.com"]
+        );
+    }
+
+    #[test]
+    fn test_collapse_keeps_nested_wildcards_under_a_demoted_one() {
+        assert_eq!(
+            collapse(
+                &[
+                    "||example.com^",
+                    "||ads.example.com^",
+                    "x.ads.example.com",
+                    "||a.cdn.example.com^",
+                ],
+                false,
+                &["example.com"],
+            ),
+            vec![
+                "0.0.0.0 example.com",
+                "||a.cdn.example.com^",
+                "||ads.example.com^",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_collapse_demoted_wildcard_under_a_kept_wildcard_stays_covered() {
+        assert_eq!(
+            collapse(
+                &["||example.com^", "||ads.example.com^", "x.ads.example.com"],
+                false,
+                &["ads.example.com"],
+            ),
+            vec!["||example.com^"]
+        );
+    }
+
+    #[test]
+    fn test_collapse_abp_output_demotes_to_exact_lines() {
+        assert_eq!(
+            collapse(
+                &["example.com", "ads.example.com", "x.ads.example.com"],
+                true,
+                &["example.com"],
+            ),
+            vec!["0.0.0.0 example.com", "||ads.example.com^"]
         );
     }
 

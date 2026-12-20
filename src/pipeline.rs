@@ -9,10 +9,10 @@ use std::time::Instant;
 
 use crate::client::HttpClient;
 use crate::config::{load_blocklists, AppConfig};
-use crate::domain::{collapse_entries, format_num, Entry};
+use crate::domain::{collapse_entries, format_num, key_domain, wildcard_domains, Entry};
 use crate::feed::{parse_feed, Feed, FeedCounts};
 use crate::progress::ProgressTracker;
-use crate::whitelist::WhitelistManager;
+use crate::whitelist::{Demotions, WhitelistManager};
 
 pub struct BlocklistManager {
     pub config: AppConfig,
@@ -222,12 +222,14 @@ impl BlocklistManager {
 
         let mut whitelisted = 0usize;
         let mut final_domains = unique_domains;
+        let mut demoted_wildcards = 0usize;
 
         // Create production lists
         if !self.config.skip_optimize {
-            let (w, f) = self.create_production_lists(&category_domains)?;
-            whitelisted = w;
-            final_domains = f;
+            let production = self.create_production_lists(&category_domains)?;
+            whitelisted = production.whitelisted;
+            final_domains = production.master_entries;
+            demoted_wildcards = production.demoted_wildcards;
         }
 
         let elapsed = start.elapsed();
@@ -265,6 +267,9 @@ impl BlocklistManager {
                 println!("Whitelisted:        {}", format_num(whitelisted));
                 println!("Final count:        {}", format_num(final_domains));
             }
+            if demoted_wildcards > 0 {
+                println!("Demoted wildcards:  {}", format_num(demoted_wildcards));
+            }
             println!("Runtime:            {:.2} seconds", elapsed.as_secs_f64());
             println!("{}", "=".repeat(60));
             println!();
@@ -285,42 +290,55 @@ impl BlocklistManager {
     fn create_production_lists(
         &self,
         category_domains: &HashMap<String, HashSet<String>>,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<Production> {
         info!("Creating production blocklists...");
+        info!("Applying whitelist filtering...");
+
+        let mut filtered: Vec<(&String, HashSet<String>)> = Vec::new();
+        let mut removed: Vec<(&String, HashSet<String>)> = Vec::new();
+        for (cat, domains) in category_domains {
+            let (cat_filtered, cat_removed) = self.whitelist.filter_domains(domains);
+            filtered.push((cat, cat_filtered));
+            removed.push((cat, cat_removed));
+        }
+        let allowed_hosts: HashSet<&str> = removed
+            .iter()
+            .flat_map(|(_, keys)| keys.iter().map(|k| key_domain(k)))
+            .collect();
+        let mut demotions: Vec<(String, Demotions)> = Vec::new();
 
         // Combine all non-NSFW domains
-        let mut all_domains: HashSet<String> = HashSet::new();
-        for (cat, domains) in category_domains {
-            if cat != "nsfw" {
-                all_domains.extend(domains.iter().cloned());
-            }
-        }
-
-        // Apply whitelist filtering
-        info!("Applying whitelist filtering...");
-        let (filtered, removed) = self.whitelist.filter_domains(&all_domains);
+        let master_keys: HashSet<String> = filtered
+            .iter()
+            .filter(|(cat, _)| *cat != "nsfw")
+            .flat_map(|(_, keys)| keys.iter().cloned())
+            .collect();
 
         // Write master file
         let master_path = Path::new(&self.config.prod_dir).join("all_domains.txt");
-        let master_entries = collapse_entries(&filtered, false);
+        let (master_entries, master_demotions) =
+            publish(&self.whitelist, &master_keys, false, &allowed_hosts);
         write_blocklist_file(&master_path, &master_entries, Some("Master"))?;
         info!(
             "Created Master blocklist: {} domains",
             format_num(master_entries.len())
         );
+        let demoted_wildcards = master_demotions.len();
+        demotions.push(("Master".to_string(), master_demotions));
 
         // Write per-category files
-        for (cat, domains) in category_domains {
-            if !domains.is_empty() {
-                let (cat_filtered, _) = self.whitelist.filter_domains(domains);
+        for (cat, cat_filtered) in &filtered {
+            if !category_domains[*cat].is_empty() {
                 let cat_path = Path::new(&self.config.prod_dir).join(format!("{cat}.txt"));
                 let label = capitalize(cat);
-                let cat_entries = collapse_entries(&cat_filtered, false);
+                let (cat_entries, cat_demotions) =
+                    publish(&self.whitelist, cat_filtered, false, &allowed_hosts);
                 write_blocklist_file(&cat_path, &cat_entries, Some(&label))?;
                 info!(
                     "Created {label} blocklist: {} domains",
                     format_num(cat_entries.len())
                 );
+                demotions.push((label.clone(), cat_demotions));
 
                 if self
                     .config
@@ -330,30 +348,75 @@ impl BlocklistManager {
                 {
                     let abp_path = Path::new(&self.config.prod_dir).join(format!("{cat}_abp.txt"));
                     let abp_label = format!("{label} (ABP)");
-                    let abp_entries = collapse_entries(&cat_filtered, true);
+                    let (abp_entries, abp_demotions) =
+                        publish(&self.whitelist, cat_filtered, true, &allowed_hosts);
                     write_blocklist_file(&abp_path, &abp_entries, Some(&abp_label))?;
                     info!(
                         "Created {abp_label} blocklist: {} entries",
                         format_num(abp_entries.len())
                     );
+                    demotions.push((abp_label, abp_demotions));
                 }
             }
         }
 
+        for (label, demoted) in demotions.iter().filter(|(_, d)| !d.is_empty()) {
+            info!(
+                "{label}: wildcards demoted to exact entries because the whitelist allows hosts \
+                 under them: {}",
+                format_num(demoted.len())
+            );
+            for (entry, wildcards) in demoted.wildcards_by_entry() {
+                debug!(
+                    "  {entry}: {} wildcards ({})",
+                    wildcards.len(),
+                    wildcards.join(", ")
+                );
+            }
+        }
+
+        let removed_set: HashSet<String> = removed
+            .iter()
+            .filter(|(cat, _)| *cat != "nsfw")
+            .flat_map(|(_, keys)| keys.iter().cloned())
+            .collect();
+
         // Whitelist report
-        if self.config.whitelist_report && removed > 0 {
-            let removed_set: HashSet<String> = all_domains.difference(&filtered).cloned().collect();
+        if self.config.whitelist_report && !removed_set.is_empty() {
             let report_path = Path::new(&self.config.prod_dir).join("whitelist_report.txt");
             self.whitelist.generate_report(
                 report_path
                     .to_str()
                     .expect("report path must be valid UTF-8"),
                 &removed_set,
+                &demotions,
             )?;
         }
 
-        Ok((removed, master_entries.len()))
+        Ok(Production {
+            whitelisted: removed_set.len(),
+            master_entries: master_entries.len(),
+            demoted_wildcards,
+        })
     }
+}
+
+fn publish(
+    whitelist: &WhitelistManager,
+    keys: &HashSet<String>,
+    all_wildcard: bool,
+    allowed_hosts: &HashSet<&str>,
+) -> (Vec<Entry>, Demotions) {
+    let candidates = wildcard_domains(keys, all_wildcard);
+    let demotions = whitelist.demotions(&candidates, allowed_hosts);
+    let entries = collapse_entries(keys, &candidates, |d| demotions.contains(d));
+    (entries, demotions)
+}
+
+struct Production {
+    whitelisted: usize,
+    master_entries: usize,
+    demoted_wildcards: usize,
 }
 
 fn report_feed_counts(name: &str, feed: &Feed) -> FeedCounts {
@@ -424,6 +487,115 @@ mod tests {
         assert!(!set.iter().any(|d| d.contains('*') || d.starts_with("||")));
     }
 
+    fn published(whitelist: &str, feeds: &[(&str, bool)], all_wildcard: bool) -> Vec<String> {
+        let whitelist = WhitelistManager::parse(whitelist, true);
+        let keys: HashSet<String> = feeds
+            .iter()
+            .flat_map(|(text, abp)| parse_feed(text, *abp).keys)
+            .collect();
+        let (filtered, removed) = whitelist.filter_domains(&keys);
+        let allowed_hosts: HashSet<&str> = removed.iter().map(|k| key_domain(k)).collect();
+        let (entries, _) = publish(&whitelist, &filtered, all_wildcard, &allowed_hosts);
+        let mut lines: Vec<String> = entries.iter().map(Entry::to_line).collect();
+        lines.sort();
+        lines
+    }
+
+    const CONVIVA_WILDCARDS: &str = "||conviva.com^\n||ads.conviva.com^\n||other.com^\n";
+    const CONVIVA_HOSTS: &str =
+        "0.0.0.0 pings.conviva.com\n0.0.0.0 foo.conviva.com\n0.0.0.0 x.other.com\n";
+
+    #[test]
+    fn whitelisted_host_under_a_wildcard_demotes_it() {
+        let lines = published(
+            "cws.conviva.com\npings.conviva.com",
+            &[(CONVIVA_WILDCARDS, true), (CONVIVA_HOSTS, false)],
+            false,
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "0.0.0.0 conviva.com",
+                "0.0.0.0 foo.conviva.com",
+                "||ads.conviva.com^",
+                "||other.com^",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_whitelisted_host_leaves_wildcards_alone() {
+        let lines = published(
+            "unrelated.example",
+            &[(CONVIVA_WILDCARDS, true), (CONVIVA_HOSTS, false)],
+            false,
+        );
+        assert_eq!(lines, vec!["||conviva.com^", "||other.com^"]);
+    }
+
+    #[test]
+    fn bare_whitelist_entry_still_removes_wildcards_at_or_below_it() {
+        let lines = published(
+            "conviva.com",
+            &[(CONVIVA_WILDCARDS, true), (CONVIVA_HOSTS, false)],
+            false,
+        );
+        assert_eq!(lines, vec!["||other.com^"]);
+    }
+
+    #[test]
+    fn flattened_feed_is_unaffected_by_a_whitelisted_subdomain() {
+        let lines = published(
+            "cws.conviva.com\npings.conviva.com",
+            &[(CONVIVA_WILDCARDS, false), (CONVIVA_HOSTS, false)],
+            false,
+        );
+        assert_eq!(
+            lines,
+            vec![
+                "0.0.0.0 ads.conviva.com",
+                "0.0.0.0 conviva.com",
+                "0.0.0.0 foo.conviva.com",
+                "0.0.0.0 other.com",
+                "0.0.0.0 x.other.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn whitelist_patterns_demote_wildcards_above_hosts_they_allow() {
+        let wildcards = "||fbcdn.example^\n||media.example^\n||events.example^\n||safe.example^\n";
+        let hosts = "0.0.0.0 a.thumbs.media.example\n0.0.0.0 b.media.example\n";
+        let whitelist = "*.fbcdn.example\n/[a-z]\\.thumbs\\.media\\.example/\n\
+                         /^v[0-9]+\\.events\\.example$/";
+        let lines = published(whitelist, &[(wildcards, true), (hosts, false)], false);
+        assert_eq!(
+            lines,
+            vec![
+                "0.0.0.0 b.media.example",
+                "0.0.0.0 events.example",
+                "0.0.0.0 fbcdn.example",
+                "0.0.0.0 media.example",
+                "||safe.example^",
+            ]
+        );
+    }
+
+    #[test]
+    fn abp_variant_writes_an_exact_entry_above_a_whitelisted_host() {
+        let hosts = "0.0.0.0 site.example\n0.0.0.0 ads.site.example\n0.0.0.0 x.ads.site.example\n\
+                     0.0.0.0 other.example\n0.0.0.0 a.other.example\n";
+        let lines = published("cdn.site.example", &[(hosts, false)], true);
+        assert_eq!(
+            lines,
+            vec![
+                "0.0.0.0 site.example",
+                "||ads.site.example^",
+                "||other.example^",
+            ]
+        );
+    }
+
     #[test]
     fn write_blocklist_file_counts_written_lines() {
         let dir =
@@ -435,7 +607,9 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
 
-        write_blocklist_file(&path, &collapse_entries(&keys, true), None).unwrap();
+        let candidates = wildcard_domains(&keys, true);
+        let entries = collapse_entries(&keys, &candidates, |_| false);
+        write_blocklist_file(&path, &entries, None).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 

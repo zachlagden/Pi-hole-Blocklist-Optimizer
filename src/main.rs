@@ -3,6 +3,7 @@ mod config;
 mod domain;
 mod feed;
 mod pipeline;
+mod probe;
 mod progress;
 mod whitelist;
 
