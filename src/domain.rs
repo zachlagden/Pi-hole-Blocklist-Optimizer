@@ -11,13 +11,8 @@ static DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-static ADBLOCK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\|\|(.+?)\^(?:\$.*)?$").unwrap());
-
 static IP_DOMAIN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\s+(\S+)$").unwrap());
-
-static COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[#!].*$").unwrap());
 
 pub fn validate_domain(domain: &str) -> bool {
     if domain.is_empty() || domain == "localhost" || domain.ends_with(".local") {
@@ -45,9 +40,9 @@ pub enum Entry {
 }
 
 impl Entry {
-    pub fn to_key(&self) -> String {
+    pub fn into_key(self) -> String {
         match self {
-            Entry::Exact(d) => d.clone(),
+            Entry::Exact(d) => d,
             Entry::Wildcard(d) => format!("||{d}^"),
         }
     }
@@ -107,62 +102,152 @@ pub fn collapse_entries(keys: &HashSet<String>, all_wildcard: bool) -> Vec<Entry
     entries
 }
 
-fn make_exact(domain: &str) -> Option<Entry> {
-    let d = normalize_domain(domain);
-    if !d.contains('*') && validate_domain(&d) {
-        Some(Entry::Exact(d))
-    } else {
-        None
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed {
+    Ignored,
+    Block { entry: Entry, important: bool },
+    BadFilter(String),
+    ModifierRule,
+}
+
+struct Rule<'a> {
+    exception: bool,
+    pattern: &'a str,
+    modifiers: Vec<&'a str>,
+}
+
+impl Rule<'_> {
+    fn has(&self, name: &str) -> bool {
+        self.modifiers.iter().any(|m| is_modifier(m, name))
+    }
+
+    fn only_important(&self) -> bool {
+        self.modifiers.iter().all(|m| is_modifier(m, "important"))
+    }
+
+    fn text_without_badfilter(&self) -> String {
+        let mut modifiers: Vec<String> = self
+            .modifiers
+            .iter()
+            .filter(|m| !is_modifier(m, "badfilter"))
+            .map(|m| m.to_lowercase())
+            .collect();
+        modifiers.sort_unstable();
+
+        let mut text = String::new();
+        if self.exception {
+            text.push_str("@@");
+        }
+        text.push_str(&self.pattern.to_lowercase());
+        if !modifiers.is_empty() {
+            text.push('$');
+            text.push_str(&modifiers.join(","));
+        }
+        text
     }
 }
 
-fn make_wildcard(domain: &str) -> Option<Entry> {
-    let d = normalize_domain(domain);
-    if !d.contains('*') && validate_domain(&d) {
-        Some(Entry::Wildcard(d))
-    } else {
-        None
-    }
+fn is_modifier(modifier: &str, name: &str) -> bool {
+    modifier.eq_ignore_ascii_case(name)
 }
 
-pub fn extract_entry(line: &str, allow_wildcards: bool) -> Option<Entry> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+fn strip_comment(line: &str) -> &str {
+    line.find(['#', '!']).map_or(line, |i| &line[..i]).trim()
+}
+
+fn split_rule(line: &str) -> Option<Rule<'_>> {
+    let (exception, rest) = match line.strip_prefix("@@") {
+        Some(rest) => (true, rest),
+        None => (false, line),
+    };
+    if rest.starts_with('/') {
         return None;
     }
+    let (pattern, modifiers) = rest.split_once('$').unwrap_or((rest, ""));
+    Some(Rule {
+        exception,
+        pattern,
+        modifiers: modifiers
+            .split(',')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .collect(),
+    })
+}
 
-    let line = COMMENT_RE.replace(line, "");
-    let line = line.trim();
+fn anchored_domain(pattern: &str) -> Option<&str> {
+    pattern.strip_prefix("||")?.strip_suffix('^')
+}
+
+fn valid_domain(domain: &str) -> Option<String> {
+    let d = normalize_domain(domain);
+    (!d.contains('*') && validate_domain(&d)).then_some(d)
+}
+
+fn block(domain: &str, wildcard: bool, important: bool) -> Parsed {
+    match valid_domain(domain) {
+        None => Parsed::Ignored,
+        Some(d) => Parsed::Block {
+            entry: if wildcard {
+                Entry::Wildcard(d)
+            } else {
+                Entry::Exact(d)
+            },
+            important,
+        },
+    }
+}
+
+pub fn parse_line(line: &str, allow_wildcards: bool) -> Parsed {
+    let line = strip_comment(line);
     if line.is_empty() {
-        return None;
+        return Parsed::Ignored;
     }
 
     if let Some(caps) = IP_DOMAIN_RE.captures(line) {
-        return make_exact(caps.get(1)?.as_str());
+        return caps
+            .get(1)
+            .map_or(Parsed::Ignored, |host| block(host.as_str(), false, false));
     }
 
-    if let Some(caps) = ADBLOCK_RE.captures(line) {
-        let domain = caps.get(1)?.as_str();
-        return if allow_wildcards {
-            make_wildcard(domain)
-        } else {
-            make_exact(domain)
+    let Some(rule) = split_rule(line) else {
+        return Parsed::Ignored;
+    };
+
+    if rule.has("badfilter") {
+        return Parsed::BadFilter(rule.text_without_badfilter());
+    }
+    if rule.exception {
+        return Parsed::Ignored;
+    }
+
+    if let Some(domain) = anchored_domain(rule.pattern) {
+        return match block(domain, allow_wildcards, rule.has("important")) {
+            Parsed::Block { .. } if !rule.only_important() => Parsed::ModifierRule,
+            parsed => parsed,
         };
+    }
+    if line.contains('$') {
+        return Parsed::Ignored;
     }
 
     if let Some(stripped) = line.strip_prefix("*.") {
-        return if allow_wildcards {
-            make_wildcard(stripped)
-        } else {
-            make_exact(stripped)
-        };
+        return block(stripped, allow_wildcards, false);
     }
 
     if !line.contains(' ') && !line.contains('/') && !line.contains('?') {
-        return make_exact(line);
+        return block(line, false, false);
     }
 
-    None
+    Parsed::Ignored
+}
+
+pub fn rule_text(line: &str) -> Option<String> {
+    let line = strip_comment(line);
+    if line.is_empty() || IP_DOMAIN_RE.is_match(line) {
+        return None;
+    }
+    split_rule(line).map(|rule| rule.text_without_badfilter())
 }
 
 pub fn format_num(n: usize) -> String {
@@ -198,67 +283,156 @@ mod tests {
         assert_eq!(normalize_domain("test.com."), "test.com");
     }
 
+    fn exact(domain: &str) -> Parsed {
+        Parsed::Block {
+            entry: Entry::Exact(domain.to_string()),
+            important: false,
+        }
+    }
+
+    fn wildcard(domain: &str) -> Parsed {
+        Parsed::Block {
+            entry: Entry::Wildcard(domain.to_string()),
+            important: false,
+        }
+    }
+
     #[test]
-    fn test_extract_entry_hosts_and_plain() {
+    fn test_parse_line_hosts_and_plain() {
         assert_eq!(
-            extract_entry("0.0.0.0 ads.example.com", true),
-            Some(Entry::Exact("ads.example.com".to_string()))
+            parse_line("0.0.0.0 ads.example.com", true),
+            exact("ads.example.com")
         );
         assert_eq!(
-            extract_entry("ads.example.com", false),
-            Some(Entry::Exact("ads.example.com".to_string()))
+            parse_line("ads.example.com", false),
+            exact("ads.example.com")
         );
     }
 
     #[test]
-    fn test_extract_entry_abp_respects_flag() {
+    fn test_parse_line_abp_respects_flag() {
+        assert_eq!(parse_line("||foo.com^", true), wildcard("foo.com"));
+        assert_eq!(parse_line("||foo.com^", false), exact("foo.com"));
+        assert_eq!(parse_line("||Foo.COM^", true), wildcard("foo.com"));
+    }
+
+    #[test]
+    fn test_parse_line_star_sugar_respects_flag() {
+        assert_eq!(parse_line("*.bar.com", true), wildcard("bar.com"));
+        assert_eq!(parse_line("*.bar.com", false), exact("bar.com"));
+    }
+
+    #[test]
+    fn test_parse_line_rejects_junk() {
+        assert_eq!(parse_line("# comment", true), Parsed::Ignored);
+        assert_eq!(parse_line("! comment", true), Parsed::Ignored);
+        assert_eq!(parse_line("", true), Parsed::Ignored);
+        assert_eq!(parse_line("||*.^", true), Parsed::Ignored);
+        assert_eq!(parse_line("*.", true), Parsed::Ignored);
+        assert_eq!(parse_line("||foo.com", true), Parsed::Ignored);
+        assert_eq!(parse_line("||foo.com/path^", true), Parsed::Ignored);
+        assert_eq!(parse_line("/^ads[0-9]+\\.com$/", true), Parsed::Ignored);
+    }
+
+    #[test]
+    fn test_parse_line_inline_comment() {
         assert_eq!(
-            extract_entry("||foo.com^", true),
-            Some(Entry::Wildcard("foo.com".to_string()))
-        );
-        assert_eq!(
-            extract_entry("||foo.com^", false),
-            Some(Entry::Exact("foo.com".to_string()))
-        );
-        assert_eq!(
-            extract_entry("||tracker.com^$third-party", true),
-            Some(Entry::Wildcard("tracker.com".to_string()))
+            parse_line("ads.example.com # inline comment", true),
+            exact("ads.example.com")
         );
     }
 
     #[test]
-    fn test_extract_entry_star_sugar_respects_flag() {
+    fn test_parse_line_important_keeps_the_block() {
+        for allow_wildcards in [true, false] {
+            let expected = if allow_wildcards {
+                Entry::Wildcard("pixel.example.com".to_string())
+            } else {
+                Entry::Exact("pixel.example.com".to_string())
+            };
+            assert_eq!(
+                parse_line("||pixel.example.com^$important", allow_wildcards),
+                Parsed::Block {
+                    entry: expected,
+                    important: true,
+                }
+            );
+        }
+        assert_eq!(parse_line("||foo.com^$", true), wildcard("foo.com"));
+    }
+
+    #[test]
+    fn test_parse_line_badfilter_is_never_a_block() {
+        for allow_wildcards in [true, false] {
+            assert_eq!(
+                parse_line("||pl.ua^$badfilter", allow_wildcards),
+                Parsed::BadFilter("||pl.ua^".to_string())
+            );
+        }
         assert_eq!(
-            extract_entry("*.bar.com", true),
-            Some(Entry::Wildcard("bar.com".to_string()))
+            parse_line("example.org$badfilter", false),
+            Parsed::BadFilter("example.org".to_string())
         );
         assert_eq!(
-            extract_entry("*.bar.com", false),
-            Some(Entry::Exact("bar.com".to_string()))
+            parse_line("||Example.org^$badfilter,important", false),
+            Parsed::BadFilter("||example.org^$important".to_string())
+        );
+        assert_eq!(
+            parse_line("@@||example.org^$badfilter", true),
+            Parsed::BadFilter("@@||example.org^".to_string())
         );
     }
 
     #[test]
-    fn test_extract_entry_rejects_junk() {
-        assert_eq!(extract_entry("# comment", true), None);
-        assert_eq!(extract_entry("", true), None);
-        assert_eq!(extract_entry("||*.^", true), None);
-        assert_eq!(extract_entry("*.", true), None);
-    }
-
-    #[test]
-    fn test_extract_entry_inline_comment() {
+    fn test_parse_line_skips_rules_with_other_modifiers() {
+        let rules = [
+            "||example.org^$dnsrewrite=1.2.3.4",
+            "||example.org^$dnsrewrite=NOERROR;A;1.2.3.4",
+            "||example.org^$denyallow=sub.example.org",
+            "||example.org^$client=127.0.0.1",
+            "||example.org^$client=~Mom|~Dad|Kids",
+            "||example.org^$dnstype=AAAA",
+            "||example.org^$ctag=device_pc|device_phone",
+            "||example.org^$respgeo=US",
+            "||example.org^$client=127.0.0.1,dnstype=A",
+            "||example.org^$important,dnstype=A",
+            "||example.org^$third-party",
+            "||example.org^$all",
+        ];
+        for rule in rules {
+            for allow_wildcards in [true, false] {
+                assert_eq!(
+                    parse_line(rule, allow_wildcards),
+                    Parsed::ModifierRule,
+                    "{rule}"
+                );
+            }
+        }
+        assert_eq!(parse_line("example.org$important", false), Parsed::Ignored);
         assert_eq!(
-            extract_entry("ads.example.com # inline comment", true),
-            Some(Entry::Exact("ads.example.com".to_string()))
+            parse_line("||example.org/ads^$dnstype=A", true),
+            Parsed::Ignored
         );
     }
 
     #[test]
-    fn test_entry_to_key() {
-        assert_eq!(Entry::Exact("foo.com".to_string()).to_key(), "foo.com");
+    fn test_rule_text_normalises_case_and_modifier_order() {
+        assert_eq!(rule_text("||Pl.UA^"), Some("||pl.ua^".to_string()));
         assert_eq!(
-            Entry::Wildcard("foo.com".to_string()).to_key(),
+            rule_text("||a.com^$dnstype=A,client=x"),
+            Some("||a.com^$client=x,dnstype=a".to_string())
+        );
+        assert_eq!(rule_text("@@||a.com^"), Some("@@||a.com^".to_string()));
+        assert_eq!(rule_text("a.com"), Some("a.com".to_string()));
+        assert_eq!(rule_text("0.0.0.0 a.com"), None);
+        assert_eq!(rule_text("# a.com"), None);
+    }
+
+    #[test]
+    fn test_entry_into_key() {
+        assert_eq!(Entry::Exact("foo.com".to_string()).into_key(), "foo.com");
+        assert_eq!(
+            Entry::Wildcard("foo.com".to_string()).into_key(),
             "||foo.com^"
         );
     }

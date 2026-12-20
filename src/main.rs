@@ -1,6 +1,7 @@
 mod client;
 mod config;
 mod domain;
+mod feed;
 mod pipeline;
 mod progress;
 mod whitelist;
