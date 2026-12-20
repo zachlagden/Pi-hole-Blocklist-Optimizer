@@ -162,19 +162,19 @@ What is guaranteed depends on the kind of whitelist entry:
 - **An exact domain.** Every wildcard on a parent domain is demoted. No host the
   entry allows is covered by a published entry.
 - **A `*.domain` entry, or a regex that can only match hosts under particular
-  domains.** In practice that is a regex ending in `$`, such as
-  `/^v[0-9]+\.events\.example\.com$/`. The optimizer works out from the pattern
-  which wildcards it could match a host under, and demotes each one. No feed has
-  to list the host. No hostname the pattern can match is covered by a published
-  entry.
+  domains.** In practice that is a regex that ends with a fixed domain and `$`,
+  such as `/^v[0-9]+\.events\.example\.com$/`. The optimizer works out from the
+  pattern which wildcards it could match a host under, and demotes each one. No
+  feed has to list the host. No hostname the pattern can match is covered by a
+  published entry.
 - **A pattern that can match a host under any domain.** Examples are `ads.*`,
   `*analytics*` and a regex with no `$`, such as `/^track/`. Full protection
   would demote every wildcard, so these protect only hostnames that a feed
-  lists: a wildcard above a listed hostname that the pattern matches is demoted.
+  lists. A wildcard above a listed hostname that the pattern matches is demoted.
   A hostname that no feed lists, and that only a pattern of this kind allows,
   can still be covered by a wildcard. When the input has wildcards, the run
-  prints a warning that names each pattern of this kind. Ending a regex in `$`
-  moves it to the group above.
+  prints a warning that names each pattern of this kind. Ending a regex with a
+  fixed domain and `$` moves it to the group above.
 - **A regex the optimizer cannot analyse.** A pattern that needs a very large
   automaton, or one that uses a Unicode class such as `\p{L}`, is treated like
   the previous group, and the warning says so.
@@ -235,7 +235,7 @@ Adblock-style lines follow AdGuard's
   does not list, such as `$third-party`, also skips the rule, as the reference
   requires.
 - `@@||domain^` is an exception. It is honoured only on an `abp` source, and
-  only against that source's own entries: it removes the source's entries at or
+  only against that source's own entries. It removes the source's entries at or
   below `domain`, and demotes the source's wildcards above `domain` to exact
   entries. A `$important` block outranks a plain exception, and a
   `@@||domain^$important` exception outranks every block. Sources without the
