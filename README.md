@@ -129,10 +129,59 @@ Run with `--whitelist-report` to see which domains were filtered and by which
 patterns.
 
 Whitelist entries match ABP rules by their domain, so `example.com` removes
-`||example.com^` and, with subdomain matching, `||ads.example.com^`. A whitelist
-entry for a subdomain does not remove a rule for its parent. For example,
-`ads.example.com` leaves `||example.com^` in place, and that rule still blocks
-`ads.example.com`. Use Pi-hole's own allowlist for that case.
+`||example.com^` and, with subdomain matching, `||ads.example.com^`.
+
+### Whitelist and wildcards
+
+Pi-hole's gravity has no exception syntax, so a published `||example.com^`
+blocks every host under `example.com`, including one you whitelisted. The
+optimizer never publishes an entry that covers a host the whitelist allows. When
+the whitelist allows a host under a wildcard without matching the wildcard's own
+domain, the wildcard is demoted to an exact entry:
+
+```
+Feeds        ||example.com^          (from an abp source)
+             0.0.0.0 ads.example.com
+             0.0.0.0 cdn.example.com
+Whitelist    cdn.example.com
+Output       0.0.0.0 example.com
+             0.0.0.0 ads.example.com
+```
+
+`example.com` stays blocked, and so does every hostname under it that a feed
+lists and the whitelist does not allow. Subdomains that no feed lists are no
+longer blocked, because the only entry that could block them would also block
+the whitelisted host. A wildcard lower down, such as `||ads.example.com^`, is
+kept as long as no whitelisted host is under it.
+
+The run logs how many wildcards it demoted. `--whitelist-report` lists them
+under the whitelist entry that caused each one.
+
+What is guaranteed depends on the kind of whitelist entry:
+
+- **An exact domain.** Every wildcard on a parent domain is demoted. No host the
+  entry allows is covered by a published entry.
+- **A `*.domain` entry, or a regex that can only match hosts under particular
+  domains.** In practice that is a regex ending in `$`, such as
+  `/^v[0-9]+\.events\.example\.com$/`. The optimizer works out from the pattern
+  which wildcards it could match a host under, and demotes each one. No feed has
+  to list the host. No hostname the pattern can match is covered by a published
+  entry.
+- **A pattern that can match a host under any domain.** Examples are `ads.*`,
+  `*analytics*` and a regex with no `$`, such as `/^track/`. Full protection
+  would demote every wildcard, so these protect only hostnames that a feed
+  lists: a wildcard above a listed hostname that the pattern matches is demoted.
+  A hostname that no feed lists, and that only a pattern of this kind allows,
+  can still be covered by a wildcard. When the input has wildcards, the run
+  prints a warning that names each pattern of this kind. Ending a regex in `$`
+  moves it to the group above.
+- **A regex the optimizer cannot analyse.** A pattern that needs a very large
+  automaton, or one that uses a Unicode class such as `\p{L}`, is treated like
+  the previous group, and the warning says so.
+
+A broad pattern demotes many wildcards. `/^api\..*\.com$/` can match a host
+under every `.com` domain, so it demotes every `.com` wildcard. Check the
+demotion count after adding a pattern.
 
 ## Configuration
 
@@ -166,9 +215,37 @@ already covers. If a list has `||example.com^`, the entries `example.com`,
 `ads.example.com` and `||cdn.example.com^` are dropped, because the rule already
 blocks them.
 
-After adding or removing the `abp` flag on a source, run once with
-`--no-incremental`. Otherwise an unchanged source is rebuilt from the cached file
-that was written under the old setting.
+After adding or removing the `abp` flag on a source, or upgrading the optimizer,
+run once with `--no-incremental`. Otherwise an unchanged source is rebuilt from
+the cached file that was written under the old setting or by the old version.
+
+### Adblock rule parsing
+
+Adblock-style lines follow AdGuard's
+[DNS filtering syntax](https://adguard-dns.io/kb/general/dns-filtering-syntax/):
+
+- `||domain^` blocks the domain. So does `||domain^$important`.
+- `||domain^$badfilter` never blocks anything. It disables the rule with the
+  same text in the same source, so a source with both `||example.com^` and
+  `||example.com^$badfilter` contributes neither. It does not disable rules in
+  other sources, or hosts-style lines such as `0.0.0.0 example.com`.
+- A rule with any other modifier is skipped. `$client`, `$denyallow`,
+  `$dnstype`, `$dnsrewrite`, `$ctag` and `$respgeo` change what the rule does,
+  so it no longer means "block this name". A modifier that AdGuard's reference
+  does not list, such as `$third-party`, also skips the rule, as the reference
+  requires.
+- `@@||domain^` is an exception. It is honoured only on an `abp` source, and
+  only against that source's own entries: it removes the source's entries at or
+  below `domain`, and demotes the source's wildcards above `domain` to exact
+  entries. A `$important` block outranks a plain exception, and a
+  `@@||domain^$important` exception outranks every block. Sources without the
+  flag ignore exceptions.
+- Regex rules (`/regex/`) and other Adblock patterns are ignored.
+
+An entry whose name is an IPv4 address is dropped, because Pi-hole ignores it.
+
+Each source logs how many rules were skipped, disabled or dropped, and the
+summary prints the totals.
 
 Lines starting with `#` are ignored.
 
@@ -226,7 +303,8 @@ each, the optimizer writes an additional `<category>_abp.txt` in the production 
 where every entry is in ABP form (`||domain^`) so it blocks the domain **and all its
 subdomains**. Subdomains of a domain already in the file are left out, so the ABP file
 is usually much shorter than the normal one. The normal `<category>.txt` is still
-written.
+written. A domain with a whitelisted host under it is the one exception. It is written
+as an exact entry, as [Whitelist and wildcards](#whitelist-and-wildcards) describes.
 
 In Pi-hole, add `<category>_abp.txt` **instead of** `<category>.txt`, not alongside it.
 The ABP file blocks everything the normal file blocks, so enabling both stores every
