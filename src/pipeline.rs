@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use crate::client::HttpClient;
 use crate::config::{load_blocklists, AppConfig};
-use crate::domain::{collapse_entries, extract_entry, format_num, Entry};
+use crate::domain::{collapse_entries, format_num, Entry};
+use crate::feed::{parse_feed, Feed, FeedCounts};
 use crate::progress::ProgressTracker;
 use crate::whitelist::WhitelistManager;
 
@@ -55,6 +56,7 @@ impl BlocklistManager {
         let mut successful = 0usize;
         let mut skipped = 0usize;
         let mut failed = 0usize;
+        let mut feed_counts = FeedCounts::default();
 
         if self.config.skip_download {
             info!("Skipping downloads, loading existing files...");
@@ -63,13 +65,14 @@ impl BlocklistManager {
                     .join(&bl.category)
                     .join(format!("{}.txt", bl.name));
                 if path.exists() {
-                    match load_domains_from_file(&path, bl.allow_wildcards) {
-                        Ok(domains) => {
-                            debug!("  {}: {} domains (from file)", bl.name, domains.len());
+                    match load_feed_from_file(&path, bl.allow_wildcards) {
+                        Ok(feed) => {
+                            debug!("  {}: {} domains (from file)", bl.name, feed.keys.len());
+                            feed_counts += report_feed_counts(&bl.name, &feed);
                             category_domains
                                 .entry(bl.category.clone())
                                 .or_default()
-                                .extend(domains);
+                                .extend(feed.keys);
                             successful += 1;
                         }
                         Err(e) => {
@@ -149,17 +152,20 @@ impl BlocklistManager {
                             .join(&bl.category)
                             .join(format!("{}.txt", bl.name));
                         if path.exists() {
-                            if let Ok(domains) = load_domains_from_file(&path, bl.allow_wildcards) {
+                            if let Ok(feed) = load_feed_from_file(&path, bl.allow_wildcards) {
+                                feed_counts += report_feed_counts(&bl.name, &feed);
                                 category_domains
                                     .entry(bl.category.clone())
                                     .or_default()
-                                    .extend(domains);
+                                    .extend(feed.keys);
                             }
                         }
                     }
                     Ok(dl) => {
                         let content = dl.content.expect("modified response must have content");
-                        let domains = process_content(&content, bl.allow_wildcards);
+                        let feed = process_content(&content, bl.allow_wildcards);
+                        feed_counts += report_feed_counts(&bl.name, &feed);
+                        let domains = feed.keys;
                         let count = domains.len();
 
                         if count == 0 {
@@ -237,6 +243,18 @@ impl BlocklistManager {
             println!("Skipped:            {skipped}");
             println!("Failed:             {failed}");
             println!("Unique domains:     {}", format_num(unique_domains));
+            if feed_counts.modifier_rules > 0 {
+                println!(
+                    "Modifier rules:     {} skipped",
+                    format_num(feed_counts.modifier_rules)
+                );
+            }
+            if feed_counts.disabled_rules > 0 {
+                println!(
+                    "Disabled rules:     {} by $badfilter",
+                    format_num(feed_counts.disabled_rules)
+                );
+            }
             if whitelisted > 0 {
                 println!("Whitelisted:        {}", format_num(whitelisted));
                 println!("Final count:        {}", format_num(final_domains));
@@ -332,18 +350,18 @@ impl BlocklistManager {
     }
 }
 
-fn process_content(content: &[u8], allow_wildcards: bool) -> HashSet<String> {
-    let text = String::from_utf8_lossy(content);
-    let mut domains = HashSet::new();
-    for line in text.lines() {
-        if let Some(entry) = extract_entry(line, allow_wildcards) {
-            domains.insert(entry.to_key());
-        }
+fn report_feed_counts(name: &str, feed: &Feed) -> FeedCounts {
+    if !feed.counts.is_zero() {
+        info!("  {name}: {}", feed.counts.describe());
     }
-    domains
+    feed.counts
 }
 
-fn load_domains_from_file(path: &Path, allow_wildcards: bool) -> Result<HashSet<String>> {
+fn process_content(content: &[u8], allow_wildcards: bool) -> Feed {
+    parse_feed(&String::from_utf8_lossy(content), allow_wildcards)
+}
+
+fn load_feed_from_file(path: &Path, allow_wildcards: bool) -> Result<Feed> {
     let content =
         std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     Ok(process_content(&content, allow_wildcards))
@@ -386,7 +404,7 @@ mod tests {
 
     #[test]
     fn process_content_emits_wildcards_when_enabled() {
-        let set = process_content(b"||foo.com^\n*.bar.com\n0.0.0.0 baz.com\n", true);
+        let set = process_content(b"||foo.com^\n*.bar.com\n0.0.0.0 baz.com\n", true).keys;
         assert!(set.contains("||foo.com^"));
         assert!(set.contains("||bar.com^"));
         assert!(set.contains("baz.com"));
@@ -394,7 +412,7 @@ mod tests {
 
     #[test]
     fn process_content_flattens_when_disabled() {
-        let set = process_content(b"||foo.com^\n*.bar.com\n", false);
+        let set = process_content(b"||foo.com^\n*.bar.com\n", false).keys;
         assert!(set.contains("foo.com"));
         assert!(set.contains("bar.com"));
         assert!(!set.iter().any(|d| d.contains('*') || d.starts_with("||")));
