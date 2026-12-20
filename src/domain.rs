@@ -62,6 +62,12 @@ impl Entry {
             Entry::Wildcard(d) => format!("||{d}^"),
         }
     }
+
+    pub fn domain(&self) -> &str {
+        match self {
+            Entry::Exact(d) | Entry::Wildcard(d) => d,
+        }
+    }
 }
 
 fn is_wildcard_key(key: &str) -> bool {
@@ -74,7 +80,7 @@ pub fn key_domain(key: &str) -> &str {
         .unwrap_or(key)
 }
 
-fn parent_domains(domain: &str) -> impl Iterator<Item = &str> {
+pub fn parent_domains(domain: &str) -> impl Iterator<Item = &str> {
     domain
         .match_indices('.')
         .map(move |(i, _)| &domain[i + 1..])
@@ -107,6 +113,7 @@ pub fn collapse_entries(keys: &HashSet<String>, all_wildcard: bool) -> Vec<Entry
 pub enum Parsed {
     Ignored,
     Block { entry: Entry, important: bool },
+    Exception { domain: String, important: bool },
     BadFilter(String),
     ModifierRule,
     IpLiteral,
@@ -207,6 +214,17 @@ fn block(domain: &str, wildcard: bool, important: bool) -> Parsed {
     }
 }
 
+fn parse_exception(rule: &Rule) -> Parsed {
+    let pattern = rule.pattern.strip_suffix('|').unwrap_or(rule.pattern);
+    match anchored_domain(pattern).and_then(valid_domain) {
+        Some(domain) if rule.only_important() => Parsed::Exception {
+            domain,
+            important: rule.has("important"),
+        },
+        _ => Parsed::Ignored,
+    }
+}
+
 pub fn parse_line(line: &str, allow_wildcards: bool) -> Parsed {
     let line = strip_comment(line);
     if line.is_empty() {
@@ -227,7 +245,7 @@ pub fn parse_line(line: &str, allow_wildcards: bool) -> Parsed {
         return Parsed::BadFilter(rule.text_without_badfilter());
     }
     if rule.exception {
-        return Parsed::Ignored;
+        return parse_exception(&rule);
     }
 
     if let Some(domain) = anchored_domain(rule.pattern) {
@@ -422,6 +440,37 @@ mod tests {
             parse_line("||example.org/ads^$dnstype=A", true),
             Parsed::Ignored
         );
+    }
+
+    #[test]
+    fn test_parse_line_exceptions() {
+        assert_eq!(
+            parse_line("@@||cdn.example.com^", true),
+            Parsed::Exception {
+                domain: "cdn.example.com".to_string(),
+                important: false,
+            }
+        );
+        assert_eq!(
+            parse_line("@@||cdn.example.com^|", true),
+            Parsed::Exception {
+                domain: "cdn.example.com".to_string(),
+                important: false,
+            }
+        );
+        assert_eq!(
+            parse_line("@@||cdn.example.com^$important", true),
+            Parsed::Exception {
+                domain: "cdn.example.com".to_string(),
+                important: true,
+            }
+        );
+        assert_eq!(
+            parse_line("@@||cdn.example.com^$dnsrewrite", true),
+            Parsed::Ignored
+        );
+        assert_eq!(parse_line("@@|cdn.example.com^|", true), Parsed::Ignored);
+        assert_eq!(parse_line("@@/example.*/", true), Parsed::Ignored);
     }
 
     #[test]
