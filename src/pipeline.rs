@@ -255,6 +255,12 @@ impl BlocklistManager {
                     format_num(feed_counts.disabled_rules)
                 );
             }
+            if feed_counts.ip_literals > 0 {
+                println!(
+                    "IP literals:        {} dropped",
+                    format_num(feed_counts.ip_literals)
+                );
+            }
             if whitelisted > 0 {
                 println!("Whitelisted:        {}", format_num(whitelisted));
                 println!("Final count:        {}", format_num(final_domains));
