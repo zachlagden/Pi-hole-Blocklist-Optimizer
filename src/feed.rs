@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::ops::AddAssign;
 
-use crate::domain::{parse_line, rule_text, Parsed};
+use crate::domain::{parent_domains, parse_line, rule_text, Entry, Parsed};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FeedCounts {
     pub modifier_rules: usize,
     pub disabled_rules: usize,
     pub ip_literals: usize,
+    pub excepted_entries: usize,
+    pub excepted_wildcards: usize,
 }
 
 impl FeedCounts {
@@ -20,6 +22,14 @@ impl FeedCounts {
             ("modifier rules skipped", self.modifier_rules),
             ("rules disabled by $badfilter", self.disabled_rules),
             ("IP literals dropped", self.ip_literals),
+            (
+                "entries removed by the feed's exceptions",
+                self.excepted_entries,
+            ),
+            (
+                "wildcards demoted by the feed's exceptions",
+                self.excepted_wildcards,
+            ),
         ];
         parts
             .iter()
@@ -35,6 +45,8 @@ impl AddAssign for FeedCounts {
         self.modifier_rules += other.modifier_rules;
         self.disabled_rules += other.disabled_rules;
         self.ip_literals += other.ip_literals;
+        self.excepted_entries += other.excepted_entries;
+        self.excepted_wildcards += other.excepted_wildcards;
     }
 }
 
@@ -42,6 +54,38 @@ impl AddAssign for FeedCounts {
 pub struct Feed {
     pub keys: HashSet<String>,
     pub counts: FeedCounts,
+}
+
+struct Block {
+    entry: Entry,
+    important: bool,
+}
+
+#[derive(Default)]
+struct Exceptions {
+    domains: HashSet<String>,
+    important_domains: HashSet<String>,
+}
+
+impl Exceptions {
+    fn add(&mut self, domain: String, important: bool) {
+        if important {
+            self.important_domains.insert(domain.clone());
+        }
+        self.domains.insert(domain);
+    }
+
+    fn applying_to(&self, block: &Block) -> &HashSet<String> {
+        if block.important {
+            &self.important_domains
+        } else {
+            &self.domains
+        }
+    }
+}
+
+fn strict_parents(domains: &HashSet<String>) -> HashSet<&str> {
+    domains.iter().flat_map(|d| parent_domains(d)).collect()
 }
 
 pub fn parse_feed(text: &str, allow_wildcards: bool) -> Feed {
@@ -58,21 +102,63 @@ pub fn parse_feed(text: &str, allow_wildcards: bool) -> Feed {
     };
 
     let mut counts = FeedCounts::default();
-    let mut keys = HashSet::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut exceptions = Exceptions::default();
 
     for line in text.lines() {
         match parse_line(line, allow_wildcards) {
             Parsed::Block { .. } if is_disabled(line) => counts.disabled_rules += 1,
-            Parsed::Block { entry, .. } => {
-                keys.insert(entry.into_key());
+            Parsed::Block { entry, important } => blocks.push(Block { entry, important }),
+            Parsed::Exception { domain, important } if allow_wildcards && !is_disabled(line) => {
+                exceptions.add(domain, important);
             }
             Parsed::BadFilter(_) | Parsed::ModifierRule => counts.modifier_rules += 1,
             Parsed::IpLiteral => counts.ip_literals += 1,
-            Parsed::Ignored => {}
+            Parsed::Exception { .. } | Parsed::Ignored => {}
         }
     }
 
+    let keys = apply_exceptions(blocks, &exceptions, &mut counts);
     Feed { keys, counts }
+}
+
+fn apply_exceptions(
+    blocks: Vec<Block>,
+    exceptions: &Exceptions,
+    counts: &mut FeedCounts,
+) -> HashSet<String> {
+    if exceptions.domains.is_empty() {
+        return blocks.into_iter().map(|b| b.entry.into_key()).collect();
+    }
+
+    let above_any = strict_parents(&exceptions.domains);
+    let above_important = strict_parents(&exceptions.important_domains);
+    let mut keys = HashSet::with_capacity(blocks.len());
+
+    for block in blocks {
+        let excepted = exceptions.applying_to(&block);
+        let domain = block.entry.domain();
+        if excepted.contains(domain) || parent_domains(domain).any(|p| excepted.contains(p)) {
+            counts.excepted_entries += 1;
+            continue;
+        }
+
+        let above = if block.important {
+            &above_important
+        } else {
+            &above_any
+        };
+        match block.entry {
+            Entry::Wildcard(domain) if above.contains(domain.as_str()) => {
+                counts.excepted_wildcards += 1;
+                keys.insert(domain);
+            }
+            entry => {
+                keys.insert(entry.into_key());
+            }
+        }
+    }
+    keys
 }
 
 #[cfg(test)]
@@ -145,6 +231,56 @@ mod tests {
                 ..FeedCounts::default()
             }
         );
+    }
+
+    #[test]
+    fn flattened_feed_ignores_exceptions() {
+        let text = "||example.com^\n0.0.0.0 cdn.example.com\n@@||cdn.example.com^\n";
+        let feed = parse_feed(text, false);
+        assert_eq!(keys(&feed), vec!["cdn.example.com", "example.com"]);
+        assert!(feed.counts.is_zero());
+    }
+
+    #[test]
+    fn exception_demotes_the_feeds_own_parent_wildcard() {
+        let text = "||example.com^\n0.0.0.0 ads.example.com\n||other.com^\n@@||cdn.example.com^\n";
+        let feed = parse_feed(text, true);
+        assert_eq!(
+            keys(&feed),
+            vec!["ads.example.com", "example.com", "||other.com^"]
+        );
+        assert_eq!(feed.counts.excepted_wildcards, 1);
+        assert_eq!(feed.counts.excepted_entries, 0);
+    }
+
+    #[test]
+    fn exception_removes_entries_at_or_below_it() {
+        let text = "||cdn.example.com^\n0.0.0.0 a.cdn.example.com\n||b.cdn.example.com^\n\
+                    0.0.0.0 keep.example.com\n@@||cdn.example.com^|\n";
+        let feed = parse_feed(text, true);
+        assert_eq!(keys(&feed), vec!["keep.example.com"]);
+        assert_eq!(feed.counts.excepted_entries, 3);
+    }
+
+    #[test]
+    fn important_block_outranks_a_plain_exception() {
+        let text = "||example.com^$important\n||cdn.example.com^$important\n@@||cdn.example.com^\n";
+        let feed = parse_feed(text, true);
+        assert_eq!(keys(&feed), vec!["||cdn.example.com^", "||example.com^"]);
+    }
+
+    #[test]
+    fn important_exception_outranks_an_important_block() {
+        let text = "||example.com^$important\n@@||cdn.example.com^$important\n";
+        let feed = parse_feed(text, true);
+        assert_eq!(keys(&feed), vec!["example.com"]);
+    }
+
+    #[test]
+    fn badfilter_cancels_an_exception() {
+        let text = "||example.com^\n@@||cdn.example.com^\n@@||cdn.example.com^$badfilter\n";
+        let feed = parse_feed(text, true);
+        assert_eq!(keys(&feed), vec!["||example.com^"]);
     }
 
     #[test]
